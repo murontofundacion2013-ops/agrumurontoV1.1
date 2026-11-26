@@ -1,0 +1,17 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.14.0
+numpy==2.0.0
+pandas==2.2.2
+scikit-learn==1.5.1
+statsmodels==0.14.2
+prophet==1.1.5
+earthengine-api==0.1.412
+huggingface-hub==0.24.6
+fastapi==0.111.1
+starlette==0.37.2
+pydantic==2.8.2
+websockets==11.0.3
+gradio==4.38.1
+folium==0.17.0
+plotly==5.22.0
+pytest==8.2.2

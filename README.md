@@ -1,5 +1,7 @@
 # AgroMüröntö IA — Sistema de monitoreo de aptitud de suelo y pronóstico agrícola
 
+> 📘 **Guía completa del sistema** (componentes, modelos, uso, autoaprendizaje y despliegue): [docs/GUIA_DEL_SISTEMA.md](docs/GUIA_DEL_SISTEMA.md)
+
 ## Propósito
 
 El sistema responde dos preguntas para una parcela de Guárico o Portuguesa (Venezuela):

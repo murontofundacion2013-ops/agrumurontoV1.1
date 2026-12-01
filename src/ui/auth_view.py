@@ -110,6 +110,7 @@ def build_login_panel(
     login_container: gr.Column,
     app_container: gr.Column,
     session_badge: gr.Markdown,
+    logout_btn: gr.Button,
 ) -> None:
     """Iniciar Sesión y Crear Cuenta."""
     with login_container:
@@ -174,7 +175,8 @@ def build_login_panel(
                 gr.update(visible=True),
                 gr.update(visible=False),
                 "⚠️ Completa tu correo electrónico y contraseña.",
-                gr.update(value=""),
+                gr.update(value="", visible=False),
+                gr.update(visible=False),
             )
 
         users = _load_users()
@@ -185,7 +187,8 @@ def build_login_panel(
                 gr.update(visible=True),
                 gr.update(visible=False),
                 "❌ Correo o contraseña incorrectos.",
-                gr.update(value=""),
+                gr.update(value="", visible=False),
+                gr.update(visible=False),
             )
 
         session_payload = {"email": clean_email, "nombre": record["nombre"]}
@@ -195,7 +198,8 @@ def build_login_panel(
             gr.update(visible=False),
             gr.update(visible=True),
             "",
-            gr.update(value=badge),
+            gr.update(value=badge, visible=True),
+            gr.update(visible=True),
         )
 
     def _do_register(nombre: str, email: str, pwd: str, pwd_confirm: str):
@@ -211,7 +215,8 @@ def build_login_panel(
                 gr.update(visible=False),
                 "",
                 "⚠️ Completa nombre, correo y contraseña.",
-                gr.update(value=""),
+                gr.update(value="", visible=False),
+                gr.update(visible=False),
             )
         if "@" not in clean_email or "." not in clean_email.split("@")[-1]:
             return (
@@ -220,7 +225,8 @@ def build_login_panel(
                 gr.update(visible=False),
                 "",
                 "⚠️ Ingresa un correo electrónico válido.",
-                gr.update(value=""),
+                gr.update(value="", visible=False),
+                gr.update(visible=False),
             )
         if len(p1) < 6:
             return (
@@ -229,7 +235,8 @@ def build_login_panel(
                 gr.update(visible=False),
                 "",
                 "⚠️ La contraseña debe tener al menos 6 caracteres.",
-                gr.update(value=""),
+                gr.update(value="", visible=False),
+                gr.update(visible=False),
             )
         if p1 != p2:
             return (
@@ -238,7 +245,8 @@ def build_login_panel(
                 gr.update(visible=False),
                 "",
                 "⚠️ Las contraseñas no coinciden.",
-                gr.update(value=""),
+                gr.update(value="", visible=False),
+                gr.update(visible=False),
             )
 
         users = _load_users()
@@ -249,7 +257,8 @@ def build_login_panel(
                 gr.update(visible=False),
                 "",
                 "⚠️ Ese correo ya está registrado. Ve a *Iniciar Sesión*.",
-                gr.update(value=""),
+                gr.update(value="", visible=False),
+                gr.update(visible=False),
             )
 
         salt = os.urandom(16)
@@ -267,14 +276,20 @@ def build_login_panel(
             gr.update(visible=True),
             "",
             "✅ Cuenta creada correctamente.",
-            gr.update(value=badge),
+            gr.update(value=badge, visible=True),
+            gr.update(visible=True),
         )
 
-    login_outputs = [session_state, login_container, app_container, login_status, session_badge]
+    login_outputs = [
+        session_state, login_container, app_container, login_status, session_badge, logout_btn
+    ]
     login_btn.click(fn=_do_login, inputs=[login_email, login_password], outputs=login_outputs)
     login_password.submit(fn=_do_login, inputs=[login_email, login_password], outputs=login_outputs)
 
-    reg_outputs = [session_state, login_container, app_container, login_status, reg_status, session_badge]
+    reg_outputs = [
+        session_state, login_container, app_container, login_status, reg_status,
+        session_badge, logout_btn,
+    ]
     register_btn.click(
         fn=_do_register,
         inputs=[reg_name, reg_email, reg_password, reg_password_confirm],

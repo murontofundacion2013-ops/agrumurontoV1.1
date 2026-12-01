@@ -26,14 +26,11 @@ def compute_fertility_index(
     entre el pipeline ETL y el servicio de inferencia online (< 50 ms).
     """
     w = AGRO_CONFIG.weights
-    # Normalización biofísica basada en rangos agronómicos de los Llanos venezolanos
     ndvi_norm = np.clip((ndvi - 0.15) / (0.85 - 0.15), 0.0, 1.0)
     ndwi_norm = np.clip((ndwi + 0.30) / (0.50 + 0.30), 0.0, 1.0)
     soc_norm = np.clip((soc_g_kg - 5.0) / (35.0 - 5.0), 0.0, 1.0)
-    # Óptimo de pH alrededor de 6.3 para maíz, arroz y sorgo
     ph_norm = np.clip(1.0 - np.abs(ph_suelo - 6.3) / 2.5, 0.0, 1.0)
 
-    # Índice de confort hidrotérmico (óptimo ~27°C y ~140 mm/mes)
     temp_score = np.clip(1.0 - np.abs(lst_c - 27.5) / 12.0, 0.0, 1.0)
     rain_score = np.clip(precip_mm / 180.0, 0.0, 1.0)
     clim_norm = 0.5 * temp_score + 0.5 * rain_score
@@ -50,18 +47,19 @@ def compute_fertility_index(
 
 def classify_suitability(ifa_value: float) -> str:
     """Traduce el valor continuo del IFA a categorías operativas de aptitud."""
-    if ifa_value >= AGRO_CONFIG.ifa_muy_alta:
+    val = float(ifa_value)
+    if val >= AGRO_CONFIG.ifa_muy_alta:
         return "Muy Apta (Clase I - Alto Rendimiento)"
-    if ifa_value >= AGRO_CONFIG.ifa_alta:
+    if val >= AGRO_CONFIG.ifa_alta:
         return "Apta (Clase II - Manejo Estándar)"
-    if ifa_value >= AGRO_CONFIG.ifa_moderada:
+    if val >= AGRO_CONFIG.ifa_moderada:
         return "Moderadamente Apta (Clase III - Requiere Enmienda/Riego)"
     return "Restringida (Clase IV - Riesgo Edafoclimático)"
 
 
 class AgroDataExtractor:
     """
-    Extrae series mensuales georreferenciadas (2020-2025) para Guárico y Portuguesa.
+    Extrae series mensuales georreferenciadas para Guárico y Portuguesa.
     Combina colecciones GEE (MODIS, CHIRPS, OpenLandMap) o ejecuta síntesis calibrada
     si el entorno no dispone de credenciales GEE activas.
     """
@@ -69,14 +67,19 @@ class AgroDataExtractor:
     def __init__(self, connector: Optional[GEEConnector] = None) -> None:
         self.connector = connector or GEEConnector()
 
-    def _extract_from_gee(self, start_year: int = 2020, end_year: int = 2025) -> pd.DataFrame:
+    def _extract_from_gee(self, start_year: int = 2020, end_year: int = 2026) -> pd.DataFrame:
         """Consulta colecciones reales en Google Earth Engine reduciendo por buffer de 5 km."""
+        if end_year < start_year:
+            raise ValueError(f"end_year ({end_year}) no puede ser menor que start_year ({start_year}).")
+
         records: List[Dict[str, object]] = []
         modis_ndvi = ee.ImageCollection("MODIS/061/MOD13Q1").select(["NDVI", "EVI"])
         modis_lst = ee.ImageCollection("MODIS/061/MOD11A2").select("LST_Day_1km")
         chirps = ee.ImageCollection("UCSB-CHG/CHIRPS/DAILY").select("precipitation")
         soc_img = ee.Image("OpenLandMap/SOL/SOL_ORGANIC-CARBON_USDA-6A1C_M/v02").select("b0")
         ph_img = ee.Image("OpenLandMap/SOL/SOL_PH-H2O_USDA-4C1A2A_M/v02").select("b0")
+
+        missing_obs = 0
 
         for node in GEO_CONFIG.municipalities:
             point = ee.Geometry.Point([float(node["lon"]), float(node["lat"])]).buffer(5000)
@@ -85,29 +88,46 @@ class AgroDataExtractor:
                 .addBands(ph_img.rename("ph"))
                 .reduceRegion(reducer=ee.Reducer.mean(), geometry=point, scale=250)
                 .getInfo()
-            )
-            soc_val = float(soil_stats.get("soc") or 14.0) * 0.5  # Escala g/kg
-            ph_val = float(soil_stats.get("ph") or 58.0) / 10.0   # Escala pH real
+            ) or {}
+            soc_val = float(soil_stats.get("soc") if soil_stats.get("soc") is not None else 14.0) * 0.5
+            ph_val = float(soil_stats.get("ph") if soil_stats.get("ph") is not None else 58.0) / 10.0
 
             for year in range(start_year, end_year + 1):
                 for month in range(1, 13):
                     start_date = ee.Date.fromYMD(year, month, 1)
                     end_date = start_date.advance(1, "month")
 
-                    veg = modis_ndvi.filterDate(start_date, end_date).mean().reduceRegion(
-                        ee.Reducer.mean(), point, 250
-                    ).getInfo()
-                    lst = modis_lst.filterDate(start_date, end_date).mean().reduceRegion(
-                        ee.Reducer.mean(), point, 1000
-                    ).getInfo()
-                    rain = chirps.filterDate(start_date, end_date).sum().reduceRegion(
-                        ee.Reducer.mean(), point, 5000
-                    ).getInfo()
+                    veg = (
+                        modis_ndvi.filterDate(start_date, end_date)
+                        .mean()
+                        .reduceRegion(ee.Reducer.mean(), point, 250)
+                        .getInfo()
+                    ) or {}
+                    lst = (
+                        modis_lst.filterDate(start_date, end_date)
+                        .mean()
+                        .reduceRegion(ee.Reducer.mean(), point, 1000)
+                        .getInfo()
+                    ) or {}
+                    rain = (
+                        chirps.filterDate(start_date, end_date)
+                        .sum()
+                        .reduceRegion(ee.Reducer.mean(), point, 5000)
+                        .getInfo()
+                    ) or {}
 
-                    ndvi = float(veg.get("NDVI") or 5500) * 0.0001
-                    evi = float(veg.get("EVI") or 3800) * 0.0001
-                    lst_c = float(lst.get("LST_Day_1km") or 15050) * 0.02 - 273.15
-                    precip = float(rain.get("precipitation") or 110.0)
+                    if (
+                        veg.get("NDVI") is None
+                        or veg.get("EVI") is None
+                        or lst.get("LST_Day_1km") is None
+                        or rain.get("precipitation") is None
+                    ):
+                        missing_obs += 1
+
+                    ndvi = float(veg.get("NDVI") if veg.get("NDVI") is not None else 5500) * 0.0001
+                    evi = float(veg.get("EVI") if veg.get("EVI") is not None else 3800) * 0.0001
+                    lst_c = float(lst.get("LST_Day_1km") if lst.get("LST_Day_1km") is not None else 15050) * 0.02 - 273.15
+                    precip = float(rain.get("precipitation") if rain.get("precipitation") is not None else 110.0)
                     ndwi = float(np.clip(0.35 * ndvi + (precip / 450.0) - 0.15, -0.4, 0.6))
                     cic = float(np.clip(soc_val * 0.85 + (ph_val - 4.5) * 2.1, 4.0, 32.0))
 
@@ -130,33 +150,35 @@ class AgroDataExtractor:
                         "cic_cmol_kg": round(cic, 2),
                     })
 
+        if missing_obs > 0:
+            logger.warning("Se aplicaron valores de respaldo en %d consultas GEE sin dato.", missing_obs)
+
         return pd.DataFrame(records)
 
     def _generate_calibrated_llanos_dataset(
-        self, start_year: int = 2020, end_year: int = 2025, seed: int = 42
+        self, start_year: int = 2020, end_year: int = 2026, seed: int = 42
     ) -> pd.DataFrame:
         """
-        Genera series agroclimáticas calibradas con la estacionalidad unimodal real
-        de los Llanos venezolanos (sequía Nov-Abr, lluvias May-Oct) y anomalías ENSO
-        (La Niña 2021-2022, El Niño 2023-2024) para ejecución sin credenciales GEE.
+        Genera series agroclimáticas calibradas con la estacionalidad de los Llanos
+        venezolanos y anomalías ENSO para ejecución sin credenciales GEE.
         """
+        if end_year < start_year:
+            raise ValueError(f"end_year ({end_year}) no puede ser menor que start_year ({start_year}).")
+
         rng = np.random.default_rng(seed)
         records: List[Dict[str, object]] = []
 
-        # Perfil bimodal/unimodal llanero mensual (Ene..Dic)
         rain_profile = np.array([12, 10, 22, 78, 175, 245, 260, 235, 185, 130, 58, 20], dtype=float)
         temp_profile = np.array([31.5, 32.8, 33.6, 32.2, 29.5, 28.0, 27.6, 28.1, 28.9, 29.6, 30.2, 30.8])
 
         for node in GEO_CONFIG.municipalities:
             is_portuguesa = node["estado"] == "Portuguesa"
-            # Portuguesa posee suelos aluviales más fértiles y mayor precipitación piedemonte
             base_soc = rng.uniform(18.0, 27.5) if is_portuguesa else rng.uniform(10.5, 19.5)
             base_ph = rng.uniform(5.8, 6.7) if is_portuguesa else rng.uniform(4.9, 6.1)
             rain_factor = 1.18 if is_portuguesa else 0.92
             temp_offset = -0.8 if is_portuguesa else 0.7
 
             for year in range(start_year, end_year + 1):
-                # Efecto El Niño 2023-2024 (+1.1°C, -18% lluvia) y tendencia cambio climático
                 climate_trend = (year - start_year) * 0.14
                 enso_rain_mult = 0.82 if year in (2023, 2024) else (1.12 if year == 2021 else 1.0)
                 enso_temp_add = 0.95 if year in (2023, 2024) else (-0.4 if year == 2021 else 0.0)
@@ -166,7 +188,6 @@ class AgroDataExtractor:
                     precip = max(0.0, rain_profile[m_idx] * rain_factor * enso_rain_mult + rng.normal(0, 14))
                     lst_c = temp_profile[m_idx] + temp_offset + climate_trend + enso_temp_add + rng.normal(0, 0.45)
 
-                    # Respuesta fenológica de la vegetación con rezago hídrico
                     moisture_idx = np.clip(precip / 220.0, 0.05, 1.15)
                     ndvi = np.clip(0.32 + 0.42 * moisture_idx + (base_soc / 90.0) + rng.normal(0, 0.025), 0.18, 0.88)
                     evi = np.clip(ndvi * 0.74 + rng.normal(0, 0.018), 0.12, 0.72)
@@ -200,8 +221,11 @@ class AgroDataExtractor:
     def run(self, output_path: Path = DATASET_PATH, force_refresh: bool = False) -> pd.DataFrame:
         """Ejecuta la ingesta, calcula el IFA y persiste el dataset georreferenciado."""
         if output_path.exists() and not force_refresh:
-            logger.info("Cargando dataset procesado existente desde %s", output_path)
-            return pd.read_csv(output_path)
+            existing_df = pd.read_csv(output_path)
+            if not existing_df.empty:
+                logger.info("Cargando dataset procesado existente desde %s", output_path)
+                return existing_df
+            logger.warning("El dataset existente en %s está vacío; regenerando.", output_path)
 
         if self.connector.initialize(interactive_fallback=False):
             try:
@@ -211,6 +235,9 @@ class AgroDataExtractor:
                 df = self._generate_calibrated_llanos_dataset()
         else:
             df = self._generate_calibrated_llanos_dataset()
+
+        if df.empty:
+            raise ValueError("No se generaron registros en AgroDataExtractor.run().")
 
         df["ifa"] = compute_fertility_index(
             ndvi=df["ndvi"].to_numpy(),

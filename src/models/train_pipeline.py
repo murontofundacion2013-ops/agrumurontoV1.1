@@ -2,7 +2,7 @@
 import json
 import logging
 import pickle
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 from sklearn.metrics import accuracy_score, mean_squared_error, r2_score
@@ -22,6 +22,7 @@ from config.settings import (
 )
 from src.etl.extract_data import AgroDataExtractor, classify_suitability
 from src.models.architectures import AgroLSTM, HybridFertilityMLP
+from src.models.prophet_agent import ProphetForecastAgent
 
 logger = logging.getLogger(__name__)
 
@@ -35,9 +36,9 @@ CLASS_MAP: Dict[str, int] = {
 
 class AgroTrainingPipeline:
     """
-    Orquesta el entrenamiento secuencial en 3 etapas (SRP):
-    1. SARIMA por estado (Guárico y Portuguesa) para pronóstico climático 2026-2027.
-    2. AgroLSTM sobre ventanas deslizantes de 12 meses para dinámica fenológica.
+    Orquesta el entrenamiento secuencial en 3 etapas:
+    1. SARIMA por estado (Guárico y Portuguesa) para pronóstico climático.
+    2. AgroLSTM sobre ventanas deslizantes temporales para dinámica fenológica.
     3. HybridFertilityMLP fusionando vectores espaciales + embeddings LSTM.
     """
 
@@ -45,10 +46,10 @@ class AgroTrainingPipeline:
         self.epochs = epochs
         self.batch_size = batch_size
         self.lr = lr
-        self.device = torch.device("cpu")  # Garantiza paridad determinista con Cloud Run CPU
+        self.device = torch.device("cpu")
 
     def _fit_sarima_forecasts(self, df: pd.DataFrame) -> Dict[str, object]:
-        """Ajusta modelos SARIMA(1,0,1)(1,1,0)[12] para precipitación y temperatura por estado."""
+        """Ajusta modelos SARIMA(1,0,1)(1,1,0)[12] para precipitación, temperatura e IFA por estado."""
         forecasts: Dict[str, object] = {"horizon_months": AGRO_CONFIG.forecast_horizon, "estados": {}}
         horizon = AGRO_CONFIG.forecast_horizon
 
@@ -58,11 +59,15 @@ class AgroTrainingPipeline:
                 .mean()
                 .sort_values("fecha")
             )
-            future_dates = pd.date_range(
-                start=pd.to_datetime(monthly["fecha"].iloc[-1]) + pd.DateOffset(months=1),
-                periods=horizon,
-                freq="MS",
-            ).strftime("%Y-%m-%d").tolist()
+            future_dates = (
+                pd.date_range(
+                    start=pd.to_datetime(monthly["fecha"].iloc[-1]) + pd.DateOffset(months=1),
+                    periods=horizon,
+                    freq="MS",
+                )
+                .strftime("%Y-%m-%d")
+                .tolist()
+            )
 
             state_payload: Dict[str, object] = {
                 "fechas_historicas": monthly["fecha"].tolist(),
@@ -121,6 +126,7 @@ class AgroTrainingPipeline:
         meta_rows: List[pd.Series] = []
 
         for _, m_df in df.sort_values(["municipio", "fecha"]).groupby("municipio"):
+            m_df = m_df.sort_values("fecha").reset_index(drop=True)
             scaled_feats = scaler.transform(m_df[feat_cols].to_numpy(dtype=np.float32))
             ifas = m_df["ifa"].to_numpy(dtype=np.float32)
             classes = m_df["aptitud_siembra"].map(CLASS_MAP).fillna(1).to_numpy(dtype=np.int64)
@@ -132,6 +138,9 @@ class AgroTrainingPipeline:
                 y_cls_list.append(int(classes[idx]))
                 meta_rows.append(m_df.iloc[idx])
 
+        if not X_seq_list:
+            raise ValueError("No hay suficientes registros para construir secuencias temporales.")
+
         return (
             np.asarray(X_seq_list, dtype=np.float32),
             np.asarray(X_curr_list, dtype=np.float32),
@@ -140,37 +149,74 @@ class AgroTrainingPipeline:
             pd.DataFrame(meta_rows).reset_index(drop=True),
         )
 
-    def run(self, force_etl: bool = False) -> Dict[str, float]:
-        """Ejecuta el pipeline completo y guarda artefactos listos para Cloud Run."""
+    def run(
+        self,
+        force_etl: bool = False,
+        feedback_rows: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Ejecuta el pipeline completo e inyecta muestras de feedback cuando hay."""
         torch.manual_seed(42)
         np.random.seed(42)
 
         df = AgroDataExtractor().run(force_refresh=force_etl)
-        self._fit_sarima_forecasts(df)
-
-        # En src/models/train_pipeline.py (importar ProphetForecastAgent arriba)
-        from src.models.prophet_agent import ProphetForecastAgent
-
-        # Dentro de AgroTrainingPipeline.run():
-        df = AgroDataExtractor().run(force_refresh=force_etl)
+        if feedback_rows:
+            fb_df = pd.DataFrame(feedback_rows)
+            df = pd.concat([df, fb_df], ignore_index=True, sort=False)
+            logger.info("Inyectadas %d muestras de feedback en el entrenamiento.", len(fb_df))
         self._fit_sarima_forecasts(df)
         ProphetForecastAgent().fit_and_serialize(df)
 
         feat_cols = list(AGRO_CONFIG.feature_columns)
+
+        # Ajustar el escalador solo con la porción temporal inicial para evitar fuga de datos
+        sorted_dates = sorted(df["fecha"].unique())
+        cutoff_idx = max(1, int(len(sorted_dates) * 0.80))
+        cutoff_date = sorted_dates[cutoff_idx - 1]
+
+        train_df = df[df["fecha"] <= cutoff_date]
+        if train_df.empty:
+            train_df = df
+
         scaler = StandardScaler()
-        scaler.fit(df[feat_cols].to_numpy(dtype=np.float32))
+        scaler.fit(train_df[feat_cols].to_numpy(dtype=np.float32))
         with open(SCALER_PATH, "wb") as f:
             pickle.dump(scaler, f)
 
         X_seq, X_curr, y_ifa, y_cls, meta_df = self._build_sequences(df, scaler)
 
-        # División temporal estricta (80% entrenamiento histórico, 20% validación reciente)
-        split_idx = int(len(X_seq) * 0.80)
+        # Máscara temporal estricta sobre meta_df para separar entrenamiento y validación reciente
+        val_mask = (meta_df["fecha"] > cutoff_date).to_numpy()
+        train_mask = ~val_mask
+
+        if not np.any(train_mask) or not np.any(val_mask):
+            split_idx = max(1, int(len(X_seq) * 0.80))
+            train_mask = np.zeros(len(X_seq), dtype=bool)
+            train_mask[:split_idx] = True
+            val_mask = ~train_mask
+
+        # El feedback de campo debe influir en el modelo: 80% entrena, 20% valida
+        if "_feedback" in meta_df.columns:
+            fb_idx = np.flatnonzero(meta_df["_feedback"].eq(True).to_numpy(dtype=bool))
+            if fb_idx.size:
+                n_train = max(1, int(round(0.8 * fb_idx.size)))
+                fb_train = fb_idx[:n_train]
+                fb_val = fb_idx[n_train:]
+                train_mask[fb_train] = True
+                val_mask[fb_train] = False
+                if fb_val.size:
+                    val_mask[fb_val] = True
+                    train_mask[fb_val] = False
+                logger.info(
+                    "Feedback repartido: %d para entrenamiento, %d para validación.",
+                    len(fb_train),
+                    len(fb_val),
+                )
+
         train_ds = TensorDataset(
-            torch.tensor(X_seq[:split_idx]),
-            torch.tensor(X_curr[:split_idx]),
-            torch.tensor(y_ifa[:split_idx]),
-            torch.tensor(y_cls[:split_idx]),
+            torch.tensor(X_seq[train_mask]),
+            torch.tensor(X_curr[train_mask]),
+            torch.tensor(y_ifa[train_mask]),
+            torch.tensor(y_cls[train_mask]),
         )
         train_loader = DataLoader(train_ds, batch_size=self.batch_size, shuffle=True)
 
@@ -218,10 +264,10 @@ class AgroTrainingPipeline:
             ifa_hat = all_ifa_pred.squeeze(-1).numpy()
             cls_hat = torch.argmax(all_logits, dim=-1).numpy()
 
-        val_ifa_true = y_ifa[split_idx:].squeeze(-1)
-        val_ifa_pred = ifa_hat[split_idx:]
-        val_cls_true = y_cls[split_idx:]
-        val_cls_pred = cls_hat[split_idx:]
+        val_ifa_true = y_ifa[val_mask].squeeze(-1)
+        val_ifa_pred = ifa_hat[val_mask]
+        val_cls_true = y_cls[val_mask]
+        val_cls_pred = cls_hat[val_mask]
 
         rmse = float(np.sqrt(mean_squared_error(val_ifa_true, val_ifa_pred)))
         r2 = float(r2_score(val_ifa_true, val_ifa_pred))
@@ -232,7 +278,12 @@ class AgroTrainingPipeline:
         meta_df["aptitud_predicha"] = meta_df["ifa_predicho"].apply(classify_suitability)
         meta_df.to_csv(RESULTS_CSV_PATH, index=False)
 
-        metrics = {"val_rmse": round(rmse, 5), "val_r2": round(r2, 4), "val_accuracy": round(acc, 4)}
+        metrics = {
+            "val_rmse": round(rmse, 5),
+            "val_r2": round(r2, 4),
+            "val_accuracy": round(acc, 4),
+            "feedback_samples": len(feedback_rows or []),
+        }
         logger.info("Entrenamiento completado con métricas: %s", metrics)
         return metrics
 

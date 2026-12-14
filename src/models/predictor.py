@@ -3,9 +3,10 @@ import json
 import pickle
 import time
 from typing import Dict, Optional
+# torch primero: en Windows evita conflictos de DLL al importar pandas/numpy antes
+import torch
 import numpy as np
 import pandas as pd
-import torch
 
 from config.settings import (
     AGRO_CONFIG,

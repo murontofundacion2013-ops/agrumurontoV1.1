@@ -1,10 +1,13 @@
 # Python 3.11 | Pytest | Verificación de Agente Prophet y Reentrenamiento Semanal
+import scripts.retrain_weekly as modulo_retrain
 from scripts.retrain_weekly import WeeklyModelRetrainer
 from src.models.prophet_agent import ProphetForecastAgent
 
 
-def test_weekly_retraining_and_prophet_exact_date() -> None:
+def test_weekly_retraining_and_prophet_exact_date(monkeypatch) -> None:
     """Valida reentrenamiento completo, compuertas de calidad y consulta exacta en Prophet."""
+    # Escenario fresco: se aísla del campeón acumulado en auditorías anteriores
+    monkeypatch.setattr(modulo_retrain, "_mejor_score_anterior", lambda: None)
     retrainer = WeeklyModelRetrainer(epochs=10)
     audit = retrainer.execute()
 

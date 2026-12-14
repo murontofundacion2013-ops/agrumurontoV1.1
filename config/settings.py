@@ -21,6 +21,8 @@ RESULTS_CSV_PATH: Path = ARTIFACTS_DIR / "resultados_agromuronto_completo.csv"
 PROPHET_MODELS_DIR: Path = ARTIFACTS_DIR / "prophet_models"
 PROPHET_FORECAST_PATH: Path = ARTIFACTS_DIR / "prophet_pronosticos.json"
 BACKUPS_DIR: Path = ARTIFACTS_DIR / "backups"
+FAO_CROPS_CONFIG_PATH: Path = BASE_DIR / "config" / "fao_crops_config.json"
+VERIFIED_SOURCES_PATH: Path = BASE_DIR / "config" / "verified_sources.json"
 
 PROPHET_MODELS_DIR.mkdir(parents=True, exist_ok=True)
 BACKUPS_DIR.mkdir(parents=True, exist_ok=True)

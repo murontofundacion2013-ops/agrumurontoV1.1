@@ -53,9 +53,10 @@ class AutoLearningScheduler:
         min_feedback: int | None = None,
         max_age_days: int | None = None,
         audit_path: Path = AUDIT_LOG_PATH,
+        harvester: Any | None = None,
     ) -> None:
         self.store = store or FeedbackStore()
-        self.retrainer = retrainer or WeeklyModelRetrainer(store=self.store)
+        self.retrainer = retrainer or WeeklyModelRetrainer(store=self.store, harvester=harvester)
         self.check_interval_s = check_interval_s or _env_int("AGRO_AUTO_CHECK_INTERVAL_S", 3600)
         self.min_feedback = min_feedback or _env_int("AGRO_FEEDBACK_THRESHOLD", 20)
         self.max_age_days = max_age_days or _env_int("AGRO_RETRAIN_MAX_AGE_DAYS", 7)

@@ -3,14 +3,15 @@ import json
 import logging
 import pickle
 from typing import Any, Dict, List, Optional, Tuple
+# torch primero: evita conflictos de DLL en Windows al importar pandas/pyarrow antes
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader, TensorDataset
 import numpy as np
 import pandas as pd
 from sklearn.metrics import accuracy_score, mean_squared_error, r2_score
 from sklearn.preprocessing import StandardScaler
 from statsmodels.tsa.statespace.sarimax import SARIMAX
-import torch
-import torch.nn as nn
-from torch.utils.data import DataLoader, TensorDataset
 
 from config.settings import (
     AGRO_CONFIG,

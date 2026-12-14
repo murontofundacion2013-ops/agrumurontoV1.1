@@ -1,0 +1,18 @@
+{
+  "version": "1.0",
+  "descripcion": "Fuentes oficiales verificables para el agente IA. Solo se extraen eventos del texto realmente descargado.",
+  "fuentes": [
+    {
+      "nombre": "NOAA CPC ENSO Diagnostic Discussion",
+      "url": "https://www.cpc.ncep.noaa.gov/products/analysis_monitoring/enso_advisory/ensodisc.shtml",
+      "tipo": "enso",
+      "estados": ["Guárico", "Portuguesa"]
+    },
+    {
+      "nombre": "NOAA CPC ENSO Status",
+      "url": "https://www.cpc.ncep.noaa.gov/products/precip/CWlink/MJO/enso.shtml",
+      "tipo": "enso",
+      "estados": ["Guárico", "Portuguesa"]
+    }
+  ]
+}

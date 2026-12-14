@@ -101,6 +101,44 @@ class FeedbackStore:
     def count_pending(self) -> int:
         return len(self.pending())
 
+    def count_verified(self) -> int:
+        """Muestras con validación unificada de campo (clase + labranza)."""
+        return sum(
+            1 for r in self.pending() if r.get("validacion_unificada") is True
+        )
+
+    def add_unified(
+        self,
+        parametros: dict[str, Any],
+        prediccion: dict[str, Any],
+        clase_confirmada: str,
+        clase_etiqueta: str,
+        *,
+        zona: str = "",
+        estado: str = "",
+        cultivo_confirmado: str = "",
+        labranza_confirmada: str = "",
+        nota: str = "",
+        usuario: str = "anónimo",
+    ) -> dict[str, Any]:
+        """Registro compatible con validación de campo unificada (retrocompativo)."""
+        return self.add(
+            {
+                "parametros": parametros,
+                "vector_caracteristicas": dict(parametros),
+                "prediccion": prediccion,
+                "clase_confirmada": clase_confirmada,
+                "clase_etiqueta": clase_etiqueta,
+                "zona": zona,
+                "estado": estado,
+                "cultivo_confirmado": cultivo_confirmado,
+                "labranza_confirmada": labranza_confirmada,
+                "validacion_unificada": True,
+                "nota": nota[:300],
+                "usuario": usuario,
+            }
+        )
+
     def mark_consumed(self, ids: Iterable[str], retrain_id: str) -> int:
         target = set(ids)
         if not target:
@@ -131,7 +169,11 @@ class FeedbackStore:
 
         for record in fuente:
             try:
-                params = record["parametros"]
+                # Retrocompatibilidad: registros antiguos usan 'parametros';
+                # los nuevos también guardan 'vector_caracteristicas'.
+                params = record.get("parametros") or record.get("vector_caracteristicas") or {}
+                if not params:
+                    continue
                 prediccion = record.get("prediccion", {})
                 lat = float(params["lat"])
                 lon = float(params["lon"])
@@ -161,6 +203,10 @@ class FeedbackStore:
                     {
                         "_feedback": True,
                         "_feedback_id": record.get("id", ""),
+                        "_zona": str(record.get("zona", "")),
+                        "_estado": str(record.get("estado", "")),
+                        "_cultivo": str(record.get("cultivo_confirmado", "")),
+                        "_labranza": str(record.get("labranza_confirmada", "")),
                         "fecha": fecha,
                         "anio": now.year,
                         "mes": now.month,

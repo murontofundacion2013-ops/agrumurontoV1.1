@@ -114,10 +114,41 @@ En este entorno los artefactos usan el motor **`fourier_enso`**, un fallback de 
 
 ### 2.7 Dashboard, monitor y autoaprendizaje
 
-- **Gradio 4.38** con tema propio, login y 5 pestañas.
+- **Gradio 4.38** con tema propio, login y 6 pestañas.
 - **Plotly** para gráficas y **Folium** para mapas.
 - **Telemetría**: `gr.Timer` cada 3 s con latencia, P95, tasa, CPU/RAM (psutil), errores y salud operativa.
 - **Feedback + reentrenamiento**: ver §5.
+
+### 2.8 Evaluación FAO y caracterización de parcelas
+
+`src/models/fao_evaluator.py` + `config/fao_crops_config.json`:
+
+- Acepta **GeoJSON** (Feature/Geometry) o **punto + buffer** en metros.
+- Elevación y pendiente: `COPERNICUS/DEM/GLO30` (respaldo `USGS/SRTMGL1_003`).
+- Suelo: arena/limo/arcilla y pH de **OpenLandMap** → textura USDA (12 clases).
+- Agua: humedad `ERA5_LAND`, balance **CHIRPS − MOD16A2GF**, clasificación Déficit / Óptimo / Exceso.
+- ZHM, **ley del mínimo FAO** (S1/S2/S3/N1/N2), factor limitante y puntaje ponderado.
+- Rendimiento: `potencial × coef_suelo × coef_hidrico × coef_clima_altitud`.
+- Serie de **60 meses** de NDVI Sentinel-2 libre de nubes y lluvia CHIRPS en **una sola petición** GEE.
+- **Resiliencia**: si GEE no autentica o falla, usa un dataset calibrado determinista y lo marca `origen_datos: fallback_calibrado`.
+
+### 2.9 Agente IA de recolección y verificación (2020–hoy)
+
+`src/models/ai_data_harvester.py`:
+
+- LLM opcional (OpenAI / Gemini / Ollama), **temperature 0.0**, salida estructurada **Pydantic**.
+- Tools reales: series Sentinel-2/CHIRPS/MODIS por particiones anuales, NOAA ONI, SoilGrids/OpenLandMap y boletines verificados.
+- Anti-alucinación: `fuente`, `fecha_observacion`, `url_o_coleccion`, `verificado`; rangos pH [3.5, 9.5], índices [-1, 1], lluvia ≥ 0; sin evidencia → `null` + `fallback_calibrado`.
+- `backfill_historico_2020()` idempotente → `artifacts/historical_master.parquet` + `artifacts/ingestion_state.json` (2020–2025 bloqueados).
+- `ingesta_incremental()` semanal automática y botón manual → fusiona datos reales antes de reentrenar.
+
+### 2.10 Clasificación adaptativa píxel a píxel y labranza
+
+`src/models/tillage_analyzer.py`: NDTI, BSI, NDVI, NDWI, LSWI y NDRE; matriz **10 m** adaptada a textura USDA/WRB, pH/SOC/CIC, drenaje y trayectoria fenológica. Cada clase tiene color único (labrado `#A0522D`, rastrojo `#708090`, maíz `#FFD700`, arroz `#00C853`, sorgo `#FF6D00`, caña `#1B5E20`, pasturas `#26A69A`). Devuelve hectáreas, píxeles y % por cultivo. Pronóstico de labranza a 30 días con Prophet/SARIMA.
+
+### 2.11 Reportes y orquestador
+
+`src/models/report_exporter.py`: XLSX (Resumen, Serie 2020–hoy, Desglose) y PDF técnico con reportlab. `src/models/system_orchestrator.py`: une todos los módulos, expone `evaluar_por_zona`, `evaluar_por_estado` (con `desglose_zonas`) y `sincronizar_y_reentrenar_manual()`.
 
 ---
 
@@ -181,6 +212,11 @@ Elige estado, fecha exacta, variable y ONI proyectado. Muestra serie ajustada, c
 
 ### 📡 Monitor de Rendimiento en Tiempo Real
 KPIs vivos, gráfico de latencia y recursos, velocímetro de salud, log de eventos, contador de feedback y botones de snapshot / reentrenamiento.
+
+### 🌾 Evaluación FAO y Parcela
+Carga un `.geojson` o usa las coordenadas con buffer; elige el cultivo (o *auto* por piso térmico). Muestra tarjeta física/FAO, rendimiento estimado, tabla de clases por factor, gráfico dual NDVI vs. lluvia de 5 años y descarga del JSON con las 4 secciones.
+
+El **panel unificado** (Zonificación y FAO) añade: alternar *Por zona / Por estado*, mapa píxel a píxel por cultivo, botón **🔄 Buscar Actualización de Datos Reales y Reentrenar Ahora**, descargas **Excel/PDF**, tarjeta de tipo de suelo (USDA + WRB + drenaje), tarjeta de labranza a 30 días y validación de campo unificada que alimenta el autoaprendizaje. El `gr.State` compartido sincroniza el contexto entre pestañas.
 
 ---
 
@@ -246,7 +282,17 @@ Si faltan artefactos, `ensure_artifacts_ready()` entrena al arrancar.
 | `AGRO_RETRAIN_MAX_AGE_DAYS` | `7` | Días máximos sin reentrenar |
 | `AGRO_AUTO_CHECK_INTERVAL_S` | `3600` | Frecuencia de revisión |
 | `AGRO_ADMIN_TOKEN` | — | Habilita `/admin/*` |
+| `GEMINI_API_KEY` | — | LLM principal del agente IA |
+| `OPENAI_API_KEY` | — | LLM de respaldo |
+| `GEMINI_MODEL` / `OPENAI_MODEL` | `gemini-2.0-flash` / `gpt-4o-mini` | Modelos |
+| `LLM_PROVIDER` | `auto` | Orden, ej. `gemini,openai` |
 | `PORT` | `7860` | Puerto HTTP |
+
+Para activar el LLM, copiar `.env.example` a `.env` y completar ambas claves. El cargador
+`load_env_file()` lee `.env` automáticamente; Gemini se intenta primero y OpenAI es el
+respaldo. El monitor muestra los proveedores activos. El botón **🔌 Probar conexión Gemini / OpenAI**
+verifica el LLM con una llamada mínima (JSON validado por Pydantic, temperature 0) y muestra
+proveedor, modelo, latencia o los errores por proveedor, sin ingestión ni reentrenamiento.
 
 ## 10. Despliegue en Google Cloud Run
 
@@ -281,10 +327,12 @@ src/models/prophet_agent.py  pronóstico exacto con ONI
 src/models/feedback_store.py almacenamiento JSONL de feedback
 src/models/auto_learning.py  scheduler, umbrales y compuertas
 src/models/snapshot_exporter.py exportación ZIP
+src/models/fao_evaluator.py   evaluación FAO + GEE con fallback
+config/fao_crops_config.json  umbrales y rendimientos por cultivo
 scripts/retrain_weekly.py    backup, calidad, rollback, auditoría
 scripts/deploy_cloud_scheduler.sh
 scripts/trigger_retrain.ps1
-tests/                       9 pruebas
+tests/                       23 pruebas
 docs/AUTO_LEARNING.md        detalle del ciclo de aprendizaje
 docs/GUIA_DEL_SISTEMA.md     esta guía
 artifacts/                   modelos, pronósticos, auditoría, backups

@@ -1,6 +1,7 @@
 # Python 3.10+ | Folium | Plotly | Pandas
 from typing import Dict, Optional
 import folium
+import numpy as np
 from folium.plugins import HeatMap
 import pandas as pd
 import plotly.graph_objects as go
@@ -245,4 +246,157 @@ def build_state_comparison_figure(results_df: pd.DataFrame) -> go.Figure:
         template="plotly_white",
         height=380,
     )
+    return fig
+
+
+def build_fao_history_figure(serie: Dict[str, object]) -> go.Figure:
+    """Gráfico dual de alto contraste: NDVI Sentinel-2 vs lluvia CHIRPS (60 meses)."""
+    fechas = list(serie.get("fechas", []))
+    ndvi = [float(v) for v in serie.get("ndvi_medio", [])]
+    lluvia = [float(v) for v in serie.get("precipitacion_mm", [])]
+
+    fig = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.10,
+        row_heights=[0.5, 0.5],
+        subplot_titles=(
+            "Vigor vegetativo — NDVI medio Sentinel-2 (libre de nubes)",
+            "Respuesta climática — Precipitación mensual CHIRPS (mm)",
+        ),
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=fechas,
+            y=ndvi,
+            mode="lines+markers",
+            name="NDVI medio",
+            line=dict(color="#065f46", width=3),
+            marker=dict(size=5, color="#10b981", line=dict(width=1, color="#064e3b")),
+            fill="tozeroy",
+            fillcolor="rgba(16, 185, 129, 0.12)",
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Bar(
+            x=fechas,
+            y=lluvia,
+            name="Precipitación (mm)",
+            marker=dict(color="#0369a1", line=dict(width=0)),
+            opacity=0.85,
+        ),
+        row=2,
+        col=1,
+    )
+
+    fig.update_layout(
+        template="plotly_white",
+        hovermode="x unified",
+        height=520,
+        legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="right", x=1),
+        margin=dict(l=55, r=25, t=70, b=35),
+        font=dict(color="#0f172a", size=12),
+        paper_bgcolor="#ffffff",
+        plot_bgcolor="#f8fafc",
+    )
+    fig.update_yaxes(title_text="NDVI", row=1, col=1, range=[0, 1], gridcolor="#cbd5e1")
+    fig.update_yaxes(title_text="mm", row=2, col=1, gridcolor="#cbd5e1")
+    fig.update_xaxes(tickangle=-45, tickfont=dict(size=10, color="#334155"), row=2, col=1)
+    return fig
+
+
+def build_pixel_folium_map(
+    lat: float,
+    lon: float,
+    matriz: list[list[int]],
+    colores: Dict[int, str],
+    nombres: Dict[int, str],
+    pixel_size_m: float = 10.0,
+) -> str:
+    """Mapa Folium con subpolígonos coloreados por cultivo detectado."""
+    import folium
+
+    m = folium.Map(location=[lat, lon], zoom_start=18, tiles="Esri World Imagery")
+    filas = len(matriz)
+    cols = len(matriz[0]) if filas else 0
+    # 10 m ≈ 0.00009° de latitud en los Llanos
+    dlat = (pixel_size_m / 111320.0)
+    dlon = (pixel_size_m / (111320.0 * max(0.1, np.cos(np.radians(lat)))))
+    lat0 = lat + (filas * dlat) / 2.0
+    lon0 = lon - (cols * dlon) / 2.0
+    for i, fila in enumerate(matriz):
+        for j, code in enumerate(fila):
+            color = colores.get(int(code), "#94a3b8")
+            folium.Rectangle(
+                bounds=[
+                    [lat0 - i * dlat, lon0 + j * dlon],
+                    [lat0 - (i + 1) * dlat, lon0 + (j + 1) * dlon],
+                ],
+                color=color,
+                fill=True,
+                fill_color=color,
+                fill_opacity=0.55,
+                weight=0,
+                tooltip=nombres.get(int(code), str(code)),
+            ).add_to(m)
+    for code, nombre in nombres.items():
+        folium.Marker(
+            [lat + 0.0004 * code, lon + 0.0004 * code],
+            icon=folium.Icon(color="white", icon_color=colores[code].lstrip("#"), icon="leaf"),
+            tooltip=f"{code}: {nombre}",
+        ).add_to(m)
+    return m.get_root().render()
+
+
+def build_zone_complete_history_figure(historial: Dict[str, object]) -> go.Figure:
+    """Historial integrado de la zona: NDVI, IFA, lluvia y eventos de labranza."""
+    fechas = list(historial.get("fechas", []))
+    ndvi = [float(v) for v in historial.get("ndvi", [])]
+    lluvia = [float(v) for v in historial.get("precipitacion_mm", [])]
+    ifa = [float(v) for v in historial.get("ifa_estimado", [])]
+    labrado = [bool(v) for v in historial.get("labrado_historico", [])]
+
+    fig = go.Figure()
+    fig.add_trace(
+        go.Scatter(
+            x=fechas, y=ndvi, name="NDVI", mode="lines",
+            line=dict(color="#065f46", width=3),
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=fechas, y=ifa, name="IFA estimado", mode="lines",
+            line=dict(color="#7c3aed", width=2.5, dash="dot"),
+        )
+    )
+    fig.add_trace(
+        go.Bar(
+            x=fechas, y=lluvia, name="Precipitación (mm)", yaxis="y2",
+            marker=dict(color="#0284c7"), opacity=0.35,
+        )
+    )
+    eventos_x = [f for f, flag in zip(fechas, labrado) if flag]
+    if eventos_x:
+        fig.add_trace(
+            go.Scatter(
+                x=eventos_x, y=[0.03] * len(eventos_x), name="Labranza histórica",
+                mode="markers", marker=dict(symbol="triangle-up", size=10, color="#dc2626"),
+                hovertemplate="Labranza detectada: %{x}<extra></extra>",
+            )
+        )
+
+    fig.update_layout(
+        template="plotly_white",
+        height=420,
+        hovermode="x unified",
+        legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="right", x=1),
+        margin=dict(l=50, r=60, t=65, b=35),
+        font=dict(color="#0f172a", size=12),
+        yaxis=dict(title="NDVI / IFA", range=[0, 1], gridcolor="#cbd5e1"),
+        yaxis2=dict(title="Precipitación (mm)", overlaying="y", side="right", showgrid=False),
+    )
+    fig.update_xaxes(tickangle=-45, tickfont=dict(size=10, color="#334155"))
     return fig

@@ -2,10 +2,15 @@ from collections import deque
 from datetime import datetime
 from functools import lru_cache
 from html import escape
+import json
+import logging
 import os
+from pathlib import Path
+import tempfile
 import threading
 import time
-from typing import Any, Tuple
+from typing import Any, Sequence, Tuple
+import torch  # primero: evita conflictos de DLL en Windows con pandas/pyarrow
 import gradio as gr
 import pandas as pd
 import plotly.graph_objects as go
@@ -18,15 +23,24 @@ except ImportError:  # pragma: no cover - entornos sin la dependencia opcional
 
 from config.settings import GEO_CONFIG
 from src.models.auto_learning import get_auto_learner
+from src.models.ai_data_harvester import estado_ingesta, llm_providers_disponibles, probar_llm
+from src.models.drift_monitor import DriftMonitor
+from src.models.fao_evaluator import evaluate_fao
 from src.models.feedback_store import CLASS_UI_OPTIONS, FeedbackStore, resolve_class_label
 from src.models.predictor import get_predictor_service
 from src.models.prophet_agent import ProphetForecastAgent
+from src.models.report_exporter import exportar_historial_excel, exportar_historial_pdf
 from src.models.snapshot_exporter import build_pre_retrain_snapshot
+from src.models.system_orchestrator import AgroSystemOrchestrator
+from src.models.tillage_analyzer import CULTIVOS_PIXEL
 from src.ui.auth_view import build_login_panel
 from src.ui.maps_plotter import (
     build_climate_forecast_figure,
+    build_pixel_folium_map,
+    build_fao_history_figure,
     build_fertility_folium_map,
     build_state_comparison_figure,
+    build_zone_complete_history_figure,
 )
 
 VARIABLE_META: dict[str, tuple[str, str, str]] = {
@@ -39,6 +53,8 @@ DEFAULT_MUNICIPALITY = "Villa Bruzual (Turén)"
 DEFAULT_LAT = 9.3303
 DEFAULT_LON = -69.1194
 DEFAULT_PLANT_DATE = "2026-05-15"
+
+logger_fao = logging.getLogger("agromuronto.fao")
 
 MURONTO_CSS = """
 .gradio-container {
@@ -308,6 +324,73 @@ button.secondary {
     margin-top: 6px;
 }
 
+.fao-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+    margin: 8px 0 14px 0;
+}
+
+.fao-item {
+    background: #f8fafc;
+    border: 1px solid #cbd5e1;
+    border-left: 4px solid #0d9488;
+    border-radius: 10px;
+    padding: 9px 12px;
+}
+
+.fao-item .fao-label {
+    font-size: 0.68rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    font-weight: 700;
+    color: #475569 !important;
+}
+
+.fao-item .fao-value {
+    font-size: 1.05rem;
+    font-weight: 800;
+    color: #0f172a !important;
+    margin-top: 2px;
+}
+
+.fao-badge {
+    display: inline-block;
+    padding: 4px 10px;
+    border-radius: 8px;
+    font-weight: 800;
+    color: #ffffff !important;
+}
+
+.fao-badge.s1 { background: #15803d !important; }
+.fao-badge.s2 { background: #0d9488 !important; }
+.fao-badge.s3 { background: #d97706 !important; }
+.fao-badge.n1, .fao-badge.n2 { background: #dc2626 !important; }
+
+.fao-warn {
+    background: #fff7ed;
+    border-left: 4px solid #ea580c;
+    border-radius: 0 8px 8px 0;
+    padding: 8px 12px;
+    font-size: 0.82rem;
+    color: #7c2d12 !important;
+    margin-top: 8px;
+}
+
+.tillage-banner {
+    background: #0f172a !important;
+    color: #e2e8f0 !important;
+    border-radius: 12px !important;
+    padding: 12px 16px !important;
+    margin: 10px 0 !important;
+    border-left: 5px solid #22d3ee !important;
+}
+
+.tillage-banner *,
+.tillage-banner strong {
+    color: #e2e8f0 !important;
+}
+
 @media (max-width: 900px) {
     .kpi-grid {
         grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -316,6 +399,9 @@ button.secondary {
         flex-direction: column !important;
         align-items: flex-start !important;
     }
+    .fao-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
 }
 """
 
@@ -323,7 +409,11 @@ button.secondary {
 class RuntimeTelemetry:
     """Telemetría ligera en memoria: latencias, eventos y salud del proceso."""
 
-    def __init__(self, history_size: int = 90) -> None:
+    def __init__(
+        self,
+        history_size: int = 90,
+        reference_ifas: Sequence[float] | None = None,
+    ) -> None:
         self._lock = threading.Lock()
         self._latencies: deque[tuple[float, float]] = deque(maxlen=history_size)
         self._resources: deque[tuple[float, float | None, float | None]] = deque(maxlen=history_size)
@@ -332,6 +422,7 @@ class RuntimeTelemetry:
         self.total_inferences = 0
         self.total_errors = 0
         self.last_latency_ms: float | None = None
+        self.drift = DriftMonitor(referencia=reference_ifas, ventana=history_size)
 
     @staticmethod
     def _stamp() -> str:
@@ -348,6 +439,12 @@ class RuntimeTelemetry:
             self.total_inferences += 1
             self.last_latency_ms = ms
             self._events.appendleft(f"`{self._stamp()}` · {detalle or 'Inferencia'} · `{ms:.1f} ms`")
+
+    def record_prediction(self, ifa: Any) -> None:
+        try:
+            self.drift.registrar(float(ifa))
+        except (TypeError, ValueError):
+            pass
 
     def record_event(self, detalle: str) -> None:
         with self._lock:
@@ -392,6 +489,7 @@ class RuntimeTelemetry:
             "ram_mb": ram_mb,
             "ram_pct": ram_pct,
             "health": _compute_health(p95, cpu_pct, errors),
+            "drift": self.drift.evaluar(),
         }
 
 
@@ -447,8 +545,13 @@ def _render_live_kpi_cards(snapshot: dict[str, Any]) -> str:
         ("CPU Proceso", _fmt_metric(snapshot["cpu_pct"], "%"), "Uso instantáneo"),
         ("RAM Proceso", _fmt_metric(snapshot["ram_mb"], " MB", 0), "Residente (RSS)"),
         ("Errores", f"{snapshot['total_errors']}", "Consultas fallidas"),
+        (
+            "Drift IFA (PSI)",
+            f"{snapshot['drift']['psi']:.3f}",
+            f"{snapshot['drift']['estado']} · {snapshot['drift']['muestras']} muestras",
+        ),
     ]
-    accents = ["", " accent-cyan", " accent-teal", " accent-slate"] * 2
+    accents = ["", " accent-cyan", " accent-teal", " accent-slate"] * 3
     html_cards = "\n".join(
         f'<div class="kpi-card{accents[i]}">'
         f'<div class="kpi-title">{escape(title)}</div>'
@@ -1063,8 +1166,11 @@ def create_gradio_app() -> gr.Blocks:
     prophet_agent = ProphetForecastAgent()
     node_names = [m["municipio"] for m in GEO_CONFIG.municipalities]
     default_oni = round(float(prophet_agent.get_latest_oni()), 2)
-    telemetry = RuntimeTelemetry()
+    telemetry = RuntimeTelemetry(
+        reference_ifas=[float(v) for v in service.results_df["ifa"].tolist()]
+    )
     feedback_store = FeedbackStore()
+    orchestrator = AgroSystemOrchestrator(service=service, prophet=prophet_agent)
 
     @lru_cache(maxsize=32)
     def _cached_map_html(year_val: int | None, hl_key: tuple | None) -> str:
@@ -1100,6 +1206,23 @@ def create_gradio_app() -> gr.Blocks:
     )
     initial_snapshot = telemetry.snapshot()
     initial_live_kpis = _render_live_kpi_cards(initial_snapshot)
+    initial_fao = evaluate_fao(
+        lat=DEFAULT_LAT, lon=DEFAULT_LON, cultivo="maiz", forzar_fallback=True
+    )
+    initial_zone = orchestrator.evaluate_zone(
+        lat=DEFAULT_LAT, lon=DEFAULT_LON, estado="Portuguesa", cultivo="maiz",
+        forzar_fallback=True,
+    )
+    initial_zone_full = orchestrator.evaluar_por_zona(
+        lat=DEFAULT_LAT, lon=DEFAULT_LON, estado="Portuguesa", cultivo="maiz",
+        forzar_fallback=True,  # arranque rápido; el usuario dispara GEE real bajo demanda
+    )
+    initial_pixel_html = build_pixel_folium_map(
+        DEFAULT_LAT, DEFAULT_LON,
+        initial_zone_full["clasificacion_pixel"]["matriz_codigos"],
+        {k: v["color"] for k, v in CULTIVOS_PIXEL.items()},
+        {k: v["nombre"] for k, v in CULTIVOS_PIXEL.items()},
+    )
 
     def on_filter_map(year_choice: str) -> str:
         year_val = None if year_choice.startswith("Todos") else int(year_choice)
@@ -1129,6 +1252,7 @@ def create_gradio_app() -> gr.Blocks:
             res["latencia_ms"],
             f"Agente geoespacial · {res['municipio_cercano']} · IFA {float(res['ifa_score']):.4f}",
         )
+        telemetry.record_prediction(res["ifa_score"])
         hl_key = (
             round(float(lat), 4),
             round(float(lon), 4),
@@ -1221,6 +1345,7 @@ def create_gradio_app() -> gr.Blocks:
             res["latencia_ms"],
             f"Escenario manual · IFA {float(res['ifa_score']):.4f} · ΔT {float(delta_temp):+.1f}°C",
         )
+        telemetry.record_prediction(res["ifa_score"])
         veredicto, accion = _classify_manual_ifa(float(res["ifa_score"]))
         hl_key = (
             round(float(lat), 4),
@@ -1327,6 +1452,7 @@ def create_gradio_app() -> gr.Blocks:
                 (time.perf_counter() - t0) * 1000.0,
                 f"Prophet · {estado} · ONI {float(oni_val):+.2f} · {var_plot}",
             )
+            telemetry.record_prediction(res["pronostico"]["ifa"]["valor"])
             return norm_date, html_out, fig
         except Exception as exc:
             telemetry.record_error(f"Prophet: {exc}")
@@ -1434,12 +1560,443 @@ def create_gradio_app() -> gr.Blocks:
         telemetry.record_event(f"Reentrenamiento manual · {result.get('status')}")
         return detalle, f"🧠 **Feedback pendiente:** {feedback_store.count_pending()} muestras"
 
+    def _render_fao_card(resultado: dict[str, Any]) -> str:
+        """Tarjeta HTML de alto contraste con el diagnóstico físico y FAO."""
+        fisico = resultado["caracterizacion_fisica_suelo_hidrico"]
+        zona = resultado["zonificacion_aptitud_fao"]
+        rend = resultado["rendimiento_estimado"]
+        clase = str(zona["clase_global_fao"])
+        geo = fisico.get("geometria", {})
+        lat_f = float(geo.get("lat", 0.0))
+        lon_f = float(geo.get("lon", 0.0))
+        nodo = min(
+            GEO_CONFIG.municipalities,
+            key=lambda n: (float(n["lat"]) - lat_f) ** 2 + (float(n["lon"]) - lon_f) ** 2,
+        )
+        ubicacion = f"{nodo['estado']} · {nodo['municipio']}"
+        coordenadas = (
+            f"{lat_f:.4f}, {lon_f:.4f} · buffer {int(geo.get('buffer_m', 500))} m"
+        )
+        items = [
+            ("Estado / Municipio", ubicacion),
+            ("Coordenadas de la parcela", coordenadas),
+            ("Altitud", f"{fisico['altitud_msnm']:.0f} msnm"),
+            ("Pendiente", f"{fisico['pendiente_pct']:.1f} %"),
+            ("Piso térmico", str(fisico["piso_termico"])),
+            ("Textura USDA", str(fisico["suelo"]["textura_usda"])),
+            ("pH del suelo", f"{fisico['suelo']['ph']:.2f}"),
+            ("Humedad volumétrica", f"{fisico['humedad_volumetrica_m3_m3']:.3f} m³/m³"),
+            ("Balance hídrico", f"{fisico['balance_hidrico_mm']:.0f} mm/año"),
+            ("Nivel hídrico", str(fisico["nivel_hidrico"]["clase"])),
+            ("Zona homogénea", str(zona["zona_homogenea_manejo"])),
+            ("Factor limitante", str(zona["factor_limitante"])),
+        ]
+        grid = "\n".join(
+            f'<div class="fao-item"><div class="fao-label">{escape(etiqueta)}</div>'
+            f'<div class="fao-value">{escape(str(valor))}</div></div>'
+            for etiqueta, valor in items
+        )
+        filas = "\n".join(
+            f"<tr><td><strong>{escape(str(k))}</strong></td><td>{escape(str(v))}</td></tr>"
+            for k, v in zona["clases_por_factor"].items()
+        )
+        advertencias = "".join(
+            f'<div class="fao-warn">⚠️ {escape(str(w))}</div>'
+            for w in fisico.get("advertencias", [])
+        )
+        origen = escape(str(fisico["origen_datos"]))
+        return f"""
+        <div class="muronto-result-box">
+            <div class="muronto-result-title">
+                🌾 Evaluación FAO · <em>{escape(str(zona['cultivo_nombre']))}</em> ·
+                📍 {escape(ubicacion)} ·
+                <span class="fao-badge {clase.lower()}">{clase}</span>
+            </div>
+            <div class="kpi-grid">
+                <div class="kpi-card"><div class="kpi-title">Puntaje de aptitud</div>
+                    <div class="kpi-value">{zona['puntaje_aptitud_pct']:.1f}%</div>
+                    <div class="kpi-sub">Ley del mínimo FAO</div></div>
+                <div class="kpi-card accent-teal"><div class="kpi-title">Rendimiento estimado</div>
+                    <div class="kpi-value">{rend['rendimiento_estimado_kg_ha']:,.0f} kg/ha</div>
+                    <div class="kpi-sub">{rend['porcentaje_alcanzado']:.1f}% del potencial</div></div>
+                <div class="kpi-card accent-slate"><div class="kpi-title">Origen de datos</div>
+                    <div class="kpi-value" style="font-size:0.95rem;">{origen}</div>
+                    <div class="kpi-sub">Sentinel-2 / CHIRPS / OpenLandMap</div></div>
+            </div>
+            <div class="fao-grid">{grid}</div>
+            <table class="muronto-table">
+                <thead><tr><th>Factor evaluado</th><th>Clase FAO</th></tr></thead>
+                <tbody>{filas}</tbody>
+            </table>
+            <div class="muronto-quote">{escape(str(zona['interpretacion']))}</div>
+            {advertencias}
+        </div>
+        """
+
+    def on_evaluate_fao(geo_file: str | None, lat: float, lon: float, buffer_m: float, cultivo: str):
+        """Evalúa un GeoJSON cargado o el punto actual; siempre devuelve un resultado limpio."""
+        geojson = None
+        if geo_file:
+            try:
+                with Path(geo_file).open("r", encoding="utf-8") as fh:
+                    geojson = json.load(fh)
+            except Exception as exc:
+                geojson = None
+                logger_fao.warning("No se pudo leer el GeoJSON: %s", exc)
+        resultado = evaluate_fao(
+            geojson=geojson,
+            lat=float(lat),
+            lon=float(lon),
+            buffer_m=int(buffer_m),
+            cultivo=cultivo,
+        )
+        out_dir = Path(tempfile.gettempdir()) / "agromuronto_fao"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        json_path = out_dir / f"fao_{stamp}.json"
+        json_path.write_text(
+            json.dumps(resultado, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        return (
+            _render_fao_card(resultado),
+            build_fao_history_figure(resultado["serie_historica_5_anios"]),
+            str(json_path),
+        )
+
+    def _render_unified_zone_card(zona: dict[str, Any]) -> str:
+        ia = zona["aptitud_ia"]
+        fao = zona["aptitud_fao"]["zonificacion_aptitud_fao"]
+        lab = zona["labranza"]
+        items = [
+            ("Zona / Nodo", f"{zona['contexto']['estado']} · {zona['contexto']['municipio']}"),
+            ("Cultivo", str(fao["cultivo_nombre"])),
+            ("IFA (IA 70 / Bio 30)", f"{ia['ifa_score']:.4f}"),
+            ("Clase agronómica", str(ia["clase"])),
+            ("Clase FAO", f"{fao['clase_global_fao']} · límite: {fao['factor_limitante']}"),
+            ("Rendimiento FAO", f"{zona['aptitud_fao']['rendimiento_estimado']['rendimiento_estimado_kg_ha']:,.0f} kg/ha"),
+            ("Estado del suelo", str(lab["estado_actual"]["clase"])),
+            ("Confianza labranza", f"{lab['estado_actual']['confianza'] * 100:.0f}%"),
+            ("Pronóstico 30 días", str(lab["pronostico_30d"]["clase"])),
+            ("Ventana sugerida", str(lab["pronostico_30d"]["ventana_sugerida"])),
+        ]
+        grid = "\n".join(
+            f'<div class="fao-item"><div class="fao-label">{escape(k)}</div>'
+            f'<div class="fao-value" style="font-size:0.92rem;">{escape(str(v))}</div></div>'
+            for k, v in items
+        )
+        return (
+            '<div class="muronto-result-box">'
+            '<div class="muronto-result-title">🧭 Expediente unificado de la zona</div>'
+            f'<div class="fao-grid">{grid}</div>'
+            '<div class="tillage-banner">'
+            f'<strong>🚜 Estado del suelo:</strong> {escape(str(lab["estado_actual"]["clase"]))} '
+            f'({lab["estado_actual"]["confianza"] * 100:.0f}% confianza)<br>'
+            f'<strong>📅 Pronóstico a 30 días:</strong> {escape(str(lab["pronostico_30d"]["clase"]))}<br>'
+            f'<strong>🛠️ Ventana sugerida:</strong> {escape(str(lab["pronostico_30d"]["ventana_sugerida"]))}'
+            "</div>"
+            f'<div class="muronto-quote">{escape(str(zona["diagnostico"]))}</div>'
+            "</div>"
+        )
+
+    def _render_state_summary(resumen: dict[str, Any]) -> str:
+        filas = "\n".join(
+            f"<tr><td>{escape(n['municipio'])}</td><td>{n['ifa']:.4f}</td>"
+            f"<td>{escape(str(n.get('dictamen', '—')))}</td>"
+            f"<td>{escape(n['clase_fao'])}</td>"
+            f"<td>{escape(str(n.get('cultivo_detectado', '—')))}</td>"
+            f"<td>{escape(n['labranza'])}</td></tr>"
+            for n in resumen["nodos"]
+        )
+        return f"""
+        <div class="muronto-result-box">
+            <div class="muronto-result-title">🗺️ Resumen agregado — {escape(str(resumen['estado']))}</div>
+            <div class="fao-grid">
+                <div class="fao-item"><div class="fao-label">IFA medio estatal</div>
+                    <div class="fao-value">{resumen['ifa_medio']:.4f}</div></div>
+                <div class="fao-item"><div class="fao-label">Zonas aptas / no aptas</div>
+                    <div class="fao-value">{resumen.get('zonas_aptas', 0)} / {resumen.get('zonas_no_aptas', 0)}</div></div>
+                <div class="fao-item"><div class="fao-label">Superficie labrada</div>
+                    <div class="fao-value">{resumen['porcentaje_labrado']:.1f}%</div></div>
+                <div class="fao-item"><div class="fao-label">Pronóstico consolidado</div>
+                    <div class="fao-value" style="font-size:0.88rem;">{escape(str(resumen['pronostico_consolidado']))}</div></div>
+            </div>
+            <table class="muronto-table">
+                <thead><tr><th>Municipio</th><th>IFA</th><th>Dictamen</th><th>FAO</th><th>Cultivo detectado</th><th>Labranza</th></tr></thead>
+                <tbody>{filas}</tbody>
+            </table>
+            <div class="muronto-quote">
+                Clases IA (I/II/III/IV): {resumen['distribucion_clases_ia_pct']} ·
+                Clases FAO: {resumen['distribucion_clases_fao_pct']}
+            </div>
+        </div>
+        """
+
+    def on_evaluate_unified(
+        scope: str,
+        estado: str,
+        cultivo: str,
+        lat: float,
+        lon: float,
+        fecha: str,
+        delta_t: float,
+        delta_p: float,
+    ):
+        """Evalúa una zona o agrega el estado y sincroniza el contexto compartido."""
+        if scope.startswith("Por estado"):
+            resumen = orchestrator.evaluar_por_estado(estado, cultivo, fecha)
+            fig = go.Figure(
+                go.Bar(
+                    x=[n["municipio"] for n in resumen["nodos"]],
+                    y=[n["ifa"] for n in resumen["nodos"]],
+                    marker_color="#0284c7",
+                )
+            )
+            fig.update_layout(
+                template="plotly_white",
+                height=420,
+                title=f"IFA por municipio — {estado}",
+                yaxis=dict(range=[0, 1], title="IFA"),
+                margin=dict(l=45, r=20, t=55, b=95),
+            )
+            fig.update_xaxes(tickangle=-45, tickfont=dict(size=10))
+            pixel_html = build_pixel_folium_map(
+                float(lat), float(lon),
+                initial_zone_full["clasificacion_pixel"]["matriz_codigos"],
+                {k: v["color"] for k, v in CULTIVOS_PIXEL.items()},
+                {k: v["nombre"] for k, v in CULTIVOS_PIXEL.items()},
+            )
+            return (
+                _render_state_summary(resumen),
+                fig,
+                pixel_html,
+                {"tipo": "estado", "estado": estado, "resumen": resumen},
+            )
+
+        zona = orchestrator.evaluar_por_zona(
+            lat=float(lat),
+            lon=float(lon),
+            estado=estado,
+            cultivo=cultivo,
+            fecha=fecha,
+            delta_t=float(delta_t),
+            delta_p=float(delta_p),
+        )
+        pix = zona["clasificacion_pixel"]
+        pixel_html = build_pixel_folium_map(
+            float(lat), float(lon), pix["matriz_codigos"],
+            {k: v["color"] for k, v in CULTIVOS_PIXEL.items()},
+            {k: v["nombre"] for k, v in CULTIVOS_PIXEL.items()},
+        )
+        return (
+            _render_unified_zone_card(zona),
+            build_zone_complete_history_figure(zona["historial_zona"]),
+            pixel_html,
+            {"tipo": "zona", "estado": estado, "lat": float(lat), "lon": float(lon), "zona": zona},
+        )
+
+    def on_unified_validation(
+        context: dict[str, Any] | None,
+        lat: float,
+        lon: float,
+        estado: str,
+        cultivo: str,
+        clase_elegida: str,
+        labranza_elegida: str,
+    ) -> str:
+        """Valida clase + labranza y envía la muestra al autoaprendizaje neuronal."""
+        zona = (context or {}).get("zona") or orchestrator.evaluate_zone(
+            lat=float(lat), lon=float(lon), estado=estado, cultivo=cultivo
+        )
+        prediccion = zona["aptitud_ia"]
+        clase_final = resolve_class_label(clase_elegida, str(prediccion["clase"]))
+        lab_detectada = str(zona["labranza"]["estado_actual"]["clase"])
+        lab_final = lab_detectada if labranza_elegida.startswith("Confirmar") else labranza_elegida
+        record = feedback_store.add_unified(
+            parametros=dict(zona["contexto"]["parametros"]),
+            prediccion={
+                "ifa": float(prediccion["ifa_score"]),
+                "clase": str(prediccion["clase"]),
+                "probabilidades": prediccion["probabilidades"],
+            },
+            clase_confirmada=clase_elegida,
+            clase_etiqueta=clase_final,
+            zona=str(zona["contexto"]["municipio"]),
+            estado=str(zona["contexto"]["estado"]),
+            cultivo_confirmado=str(cultivo),
+            labranza_confirmada=lab_final,
+            nota=f"Labranza detectada: {lab_detectada}",
+            usuario=(session_state.value or {}).get("email", "anónimo"),
+        )
+        telemetry.record_event(
+            f"Validación unificada · {clase_final} · {lab_final} · {record['id']}"
+        )
+        return (
+            f"✅ Muestra **{record['id']}** enviada al autoaprendizaje.\n\n"
+            f"- Aptitud confirmada: *{clase_final}*\n"
+            f"- Labranza confirmada: *{lab_final}*\n"
+            f"- Pendientes: **{feedback_store.count_pending()}** "
+            f"(verificadas: **{feedback_store.count_verified()}**) · "
+            "se reentrena al llegar al umbral o por ciclo semanal."
+        )
+
+    def _expediente_activo(context: dict[str, Any] | None) -> dict[str, Any]:
+        if context:
+            if context.get("zona"):
+                return context["zona"]
+            if context.get("resumen"):
+                return context["resumen"]
+        return initial_zone_full
+
+    def on_export_excel(context: dict[str, Any] | None) -> str:
+        return exportar_historial_excel(_expediente_activo(context))
+
+    def on_export_pdf(context: dict[str, Any] | None) -> str:
+        return exportar_historial_pdf(_expediente_activo(context))
+
+    def _opciones_municipios() -> list[tuple[str, str]]:
+        return [
+            (
+                f"{n['estado']} · {n['municipio']} ({float(n['lat']):.4f}, {float(n['lon']):.4f})",
+                f"{float(n['lat'])},{float(n['lon'])}",
+            )
+            for n in GEO_CONFIG.municipalities
+        ]
+
+    def _render_municipios_tabla(filtro: str, con_evaluacion: bool = True) -> str:
+        estados = ["Guárico", "Portuguesa"] if filtro == "Todos" else [filtro]
+        coords = {
+            str(n["municipio"]): (float(n["lat"]), float(n["lon"]))
+            for n in GEO_CONFIG.municipalities
+        }
+        filas = []
+        for estado in estados:
+            if con_evaluacion:
+                resumen_estado = orchestrator.evaluate_state(
+                    estado, cultivo="auto", fecha=datetime.now().strftime("%Y-%m-%d")
+                )
+                nodos = resumen_estado["nodos"]
+            else:
+                nodos = [
+                    {
+                        "municipio": str(n["municipio"]),
+                        "ifa": None, "clase_ia": "—", "clase_fao": "—", "labranza": "—",
+                        "dictamen": "—", "cultivo_detectado": "—",
+                    }
+                    for n in GEO_CONFIG.municipalities if n["estado"] == estado
+                ]
+            for nodo in nodos:
+                lat, lon = coords.get(nodo["municipio"], (0.0, 0.0))
+                ifa = (
+                    f"{float(nodo['ifa']):.4f}" if nodo.get("ifa") is not None else "—"
+                )
+                filas.append(
+                    "<tr>"
+                    f"<td>{escape(estado)}</td>"
+                    f"<td>{escape(str(nodo['municipio']))}</td>"
+                    f"<td>{lat:.4f}</td><td>{lon:.4f}</td>"
+                    f"<td>{ifa}</td>"
+                    f"<td>{escape(str(nodo.get('dictamen', '—')))}</td>"
+                    f"<td>{escape(str(nodo['clase_ia']))}</td>"
+                    f"<td>{escape(str(nodo['clase_fao']))}</td>"
+                    f"<td>{escape(str(nodo.get('cultivo_detectado', '—')))}</td>"
+                    f"<td>{escape(str(nodo['labranza']))}</td>"
+                    "</tr>"
+                )
+        sello = (
+            datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            if con_evaluacion else "sin calcular — pulse CARGAR EVALUACIÓN"
+        )
+        return (
+            '<div class="muronto-result-box">'
+            f'<div class="muronto-result-title">🗺️ Municipios evaluados · actualizado: {escape(sello)}</div>'
+            '<table class="muronto-table">'
+            "<thead><tr><th>Estado</th><th>Municipio</th><th>Latitud</th><th>Longitud</th>"
+            "<th>IFA</th><th>Dictamen</th><th>Clase IA</th><th>Clase FAO</th>"
+            "<th>Cultivo detectado</th><th>Labranza</th></tr></thead>"
+            f"<tbody>{''.join(filas)}</tbody></table></div>"
+        )
+
+    def on_cargar_municipios(filtro: str):
+        orchestrator.evaluate_state.cache_clear()  # refresco real bajo demanda
+        return gr.update(choices=_opciones_municipios()), _render_municipios_tabla(
+            filtro, con_evaluacion=True
+        )
+
+    def on_refrescar_municipios(filtro: str) -> str:
+        """Refresco automático: recalcula la tabla sin resetear el dropdown."""
+        orchestrator.evaluate_state.cache_clear()
+        return _render_municipios_tabla(filtro, con_evaluacion=True)
+
+    def on_seleccionar_municipio(valor: str):
+        try:
+            lat, lon = str(valor).split(",")
+            lat_f, lon_f = float(lat), float(lon)
+        except Exception:
+            lat_f, lon_f = DEFAULT_LAT, DEFAULT_LON
+        # Si había un GeoJSON cargado, se limpia para que manden las coordenadas del nodo
+        return lat_f, lon_f, gr.update(value=None)
+
+    def on_sync_retrain(estado: str) -> str:
+        """Botón manual: ingesta de datos reales 2020-hoy + reentrenamiento forzado."""
+        try:
+            resultado = orchestrator.sincronizar_y_reentrenar_manual(
+                estado=estado or "Portuguesa", forzar_actualizacion=True
+            )
+            synced = estado_ingesta()
+            return (
+                f"✅ **Sincronización y reentrenamiento completados**\n\n"
+                f"- Registros reales nuevos: **{resultado['nuevos_registros_reales']}**\n"
+                f"- Fuentes: {', '.join(resultado['fuentes_consultadas']) or 'fallback calibrado'}\n"
+                f"- Última sincronización: `{synced.get('ultima_sincronizacion')}`\n"
+                f"- RMSE: `{resultado['rmse']}` · R²: `{resultado['r2']}`\n"
+                f"- Pesos actualizados: **{'sí' if resultado['pesos_actualizados'] else 'no'}**"
+            )
+        except Exception as exc:
+            return f"⚠️ No se pudo completar la sincronización: {exc}"
+
+    def _sync_status() -> str:
+        s = estado_ingesta()
+        return (
+            f"🔄 Última sincronización 2020–hoy: `{s.get('ultima_sincronizacion')}` · "
+            f"registros: **{s.get('registros_totales', 0)}** · "
+            f"años bloqueados: {s.get('locked_years', [])} · próximo ciclo: 7 días / 20 feedbacks"
+            f" · LLM: {', '.join(llm_providers_disponibles()) or 'sin clave (fallback directo)'}"
+        )
+
+    def on_test_llm() -> str:
+        """Prueba de conexión real (una llamada mínima, sin ingestión ni entrenamiento)."""
+        diagnostico = probar_llm()
+        if diagnostico.conectado:
+            return (
+                f"✅ **LLM conectado**: `{diagnostico.proveedor}` · modelo "
+                f"`{diagnostico.modelo}` · latencia **{diagnostico.latencia_ms:.0f} ms**\n\n"
+                f"{diagnostico.mensaje}"
+            )
+        detalles = "\n".join(
+            f"- `{i['proveedor']}`: {i['estado']} — {i['detalle']}"
+            for i in diagnostico.intentos
+        ) or "- No hay claves configuradas."
+        sugerencias = ""
+        if any(code in i["detalle"] for i in diagnostico.intentos for code in ("404", "400")):
+            sugerencias += (
+                "\n\n💡 **Gemini 400/404**: el modelo configurado no es válido para tu clave. "
+                "El sistema ya descubrió y probó modelos de texto disponibles; si sigue fallando, "
+                "revisa `GEMINI_MODEL` en `.env` (evita modelos `tts`/`image`/`preview`)."
+            )
+        if any("403" in i["detalle"] for i in diagnostico.intentos):
+            sugerencias += (
+                "\n\n💡 **OpenAI 403**: la clave fue rechazada. Verifica que esté completa y activa "
+                "en https://platform.openai.com/api-keys (y que no tenga espacios en `.env`)."
+            )
+        return f"⚠️ **LLM no conectado**\n\n{diagnostico.mensaje}\n\n{detalles}{sugerencias}"
+
     with gr.Blocks(
         title="AgroMüröntö — Centro de Innovación para el Desarrollo",
         theme=gr.themes.Soft(primary_hue="sky", secondary_hue="cyan"),
         css=MURONTO_CSS,
     ) as demo:
         session_state = gr.State(value=None)
+        zone_context = gr.State(value=None)
         login_container = gr.Column(visible=True, elem_classes=["muronto-card"])
         app_container = gr.Column(visible=False)
 
@@ -1453,6 +2010,113 @@ def create_gradio_app() -> gr.Blocks:
                     visible=False,
                     elem_classes=["logout-btn"],
                 )
+
+            def _unified_panel(estado_default: str):
+                """Panel reutilizable de evaluación unificada y validación de campo."""
+                gr.Markdown("### 🔗 EVALUACIÓN UNIFICADA (ZONA / ESTADO) Y LABRANZA")
+                with gr.Row():
+                    scope = gr.Radio(
+                        choices=["Por zona", "Por estado"],
+                        value="Por zona",
+                        label="ALCANCE DE LA EVALUACIÓN",
+                    )
+                    estado = gr.Dropdown(
+                        choices=["Guárico", "Portuguesa"],
+                        value=estado_default,
+                        label="ESTADO",
+                    )
+                    cultivo = gr.Dropdown(
+                        choices=[
+                            ("Auto según piso térmico", "auto"),
+                            ("Maíz", "maiz"),
+                            ("Arroz", "arroz"),
+                            ("Sorgo", "sorgo"),
+                            ("Caña de azúcar", "cana_de_azucar"),
+                            ("Café", "cafe"),
+                        ],
+                        value="auto",
+                        label="CULTIVO",
+                    )
+                with gr.Row():
+                    lat = gr.Number(value=DEFAULT_LAT, label="LATITUD (°N)")
+                    lon = gr.Number(value=DEFAULT_LON, label="LONGITUD (°W)")
+                    fecha = gr.Textbox(value=DEFAULT_PLANT_DATE, label="FECHA (AAAA-MM-DD)")
+                with gr.Row():
+                    delta_t = gr.Slider(-1.5, 4.0, value=0.0, step=0.1, label="ΔT (°C)")
+                    delta_p = gr.Slider(-40.0, 30.0, value=0.0, step=1.0, label="ΔP (%)")
+                evaluar = gr.Button(
+                    "EVALUAR Y SINCRONIZAR CONTEXTO",
+                    variant="primary",
+                    elem_classes=["muronto-cta"],
+                )
+                tarjeta = gr.HTML(value=_render_unified_zone_card(initial_zone))
+                grafico = gr.Plot(
+                    value=build_zone_complete_history_figure(initial_zone["historial_zona"]),
+                    label="Historial integrado: NDVI · IFA · Lluvia · Labranza",
+                )
+                mapa_pixeles = gr.HTML(value=initial_pixel_html, label="Mapa píxel a píxel por cultivo (10 m)")
+                with gr.Row():
+                    sync_btn = gr.Button(
+                        "🔄 Buscar Actualización de Datos Reales y Reentrenar Ahora",
+                        variant="primary",
+                        elem_classes=["muronto-cta"],
+                    )
+                    sync_status = gr.Markdown(value=_sync_status())
+                with gr.Row():
+                    llm_test_btn = gr.Button("🔌 Probar conexión Gemini / OpenAI", variant="secondary")
+                    llm_test_status = gr.Markdown(
+                        "Verifica el LLM activo sin ejecutar ingestión ni reentrenamiento."
+                    )
+                with gr.Row():
+                    export_xlsx_btn = gr.Button("📥 Descargar Historial Excel (.xlsx)", variant="secondary")
+                    export_pdf_btn = gr.Button("📄 Descargar Reporte PDF (.pdf)", variant="secondary")
+                    export_file = gr.File(label="Reporte generado", interactive=False)
+                gr.Markdown("### ✅ VALIDACIÓN DE CAMPO UNIFICADA")
+                with gr.Row():
+                    clase = gr.Radio(
+                        choices=list(CLASS_UI_OPTIONS.keys()),
+                        value="Confirmar predicción",
+                        label="APTITUD OBSERVADA",
+                    )
+                    labranza = gr.Radio(
+                        choices=[
+                            "Confirmar detectado",
+                            "Labrado (Suelo preparado)",
+                            "No labrado (Rastrojo / Barbecho)",
+                            "Con cobertura vegetal / Cultivo en pie",
+                        ],
+                        value="Confirmar detectado",
+                        label="LABRANZA OBSERVADA",
+                    )
+                validar = gr.Button(
+                    "💾 VALIDAR Y ENVIAR AL AUTOAPRENDIZAJE",
+                    variant="secondary",
+                )
+                estado_validacion = gr.Markdown(
+                    f"Muestras pendientes: **{feedback_store.count_pending()}** · "
+                    f"verificadas: **{feedback_store.count_verified()}**"
+                )
+
+                evaluar.click(
+                    fn=on_evaluate_unified,
+                    inputs=[scope, estado, cultivo, lat, lon, fecha, delta_t, delta_p],
+                    outputs=[tarjeta, grafico, mapa_pixeles, zone_context],
+                )
+                estado.change(fn=lambda e: e, inputs=[estado], outputs=[zone_context])
+                validar.click(
+                    fn=on_unified_validation,
+                    inputs=[zone_context, lat, lon, estado, cultivo, clase, labranza],
+                    outputs=[estado_validacion],
+                )
+                sync_btn.click(fn=on_sync_retrain, inputs=[estado], outputs=[sync_status])
+                llm_test_btn.click(fn=on_test_llm, inputs=[], outputs=[llm_test_status])
+                export_xlsx_btn.click(
+                    fn=on_export_excel, inputs=[zone_context], outputs=[export_file]
+                )
+                export_pdf_btn.click(
+                    fn=on_export_pdf, inputs=[zone_context], outputs=[export_file]
+                )
+                return tarjeta, grafico, mapa_pixeles, estado_validacion
 
             with gr.Tabs():
                 # TAB 1: Zonificación Georreferenciada
@@ -1742,6 +2406,22 @@ def create_gradio_app() -> gr.Blocks:
                         retrain_status_md = gr.Markdown(
                             "Descargue el snapshot si desea guardar el estado **antes** de reentrenar."
                         )
+                        gr.Markdown("### 🤖 AGENTE IA DE DATOS REALES (2020–HOY)")
+                        with gr.Row():
+                            monitor_sync_btn = gr.Button(
+                                "🔄 Buscar Actualización de Datos Reales y Reentrenar Ahora",
+                                variant="primary",
+                                elem_classes=["muronto-cta"],
+                            )
+                            monitor_sync_status = gr.Markdown(value=_sync_status())
+                        with gr.Row():
+                            monitor_llm_btn = gr.Button(
+                                "🔌 Probar conexión Gemini / OpenAI",
+                                variant="secondary",
+                            )
+                            monitor_llm_status = gr.Markdown(
+                                "Pulse para verificar el LLM activo (una llamada mínima, sin reentrenar)."
+                            )
                         live_kpi_html = gr.HTML(value=initial_live_kpis)
                         with gr.Row():
                             with gr.Column(scale=3):
@@ -1786,6 +2466,119 @@ def create_gradio_app() -> gr.Blocks:
                             inputs=[session_state],
                             outputs=[retrain_status_md, feedback_pending_md],
                         )
+                        monitor_sync_btn.click(
+                            fn=lambda: on_sync_retrain("Portuguesa"),
+                            inputs=[],
+                            outputs=[monitor_sync_status],
+                        )
+                        monitor_llm_btn.click(
+                            fn=on_test_llm,
+                            inputs=[],
+                            outputs=[monitor_llm_status],
+                        )
+
+                # TAB 6: Evaluación FAO y caracterización de parcela
+                with gr.TabItem("🌾 Evaluación FAO y Parcela"):
+                    with gr.Column(elem_classes=["muronto-card"]):
+                        gr.Markdown(
+                            "### EVALUACIÓN DE APTITUD FAO Y CARACTERIZACIÓN DE PARCELA\n"
+                            "Carga un polígono GeoJSON o usa las coordenadas con un buffer. "
+                            "Se aplica la metodología FAO (S1–N2), la ley del mínimo y el "
+                            "cálculo de rendimiento estimado. Si GEE no está disponible se "
+                            "usa un respaldo calibrado, señalado en el diagnóstico."
+                        )
+                        gr.Markdown("### 📍 SELECCIONA UN MUNICIPIO DE GUÁRICO O PORTUGUESA")
+                        with gr.Row():
+                            municipio_estado_filtro = gr.Radio(
+                                choices=["Todos", "Guárico", "Portuguesa"],
+                                value="Todos",
+                                label="FILTRAR POR ESTADO",
+                            )
+                            cargar_municipios_btn = gr.Button(
+                                "CARGAR EVALUACIÓN DE MUNICIPIOS",
+                                variant="secondary",
+                            )
+                        municipio_sel = gr.Dropdown(
+                            choices=_opciones_municipios(),
+                            label="MUNICIPIO A EVALUAR (ESTADO · COORDENADAS)",
+                        )
+                        municipios_tabla = gr.HTML(
+                            value=_render_municipios_tabla("Todos", con_evaluacion=False)
+                        )
+                        municipios_timer = gr.Timer(
+                            value=600, active=True
+                        )  # refresco automático cada 10 min
+                        with gr.Row():
+                            fao_geojson = gr.File(
+                                label="ARCHIVO GEOJSON (OPCIONAL)",
+                                file_types=[".geojson", ".json"],
+                                type="filepath",
+                            )
+                            with gr.Column():
+                                fao_lat = gr.Number(value=DEFAULT_LAT, label="LATITUD (°N)")
+                                fao_lon = gr.Number(value=DEFAULT_LON, label="LONGITUD (°W)")
+                                fao_buffer = gr.Slider(
+                                    100, 5000, value=500, step=100, label="BUFFER CIRCULAR (m)"
+                                )
+                                fao_crop = gr.Dropdown(
+                                    choices=[
+                                        ("Auto según piso térmico", "auto"),
+                                        ("Maíz", "maiz"),
+                                        ("Arroz", "arroz"),
+                                        ("Sorgo", "sorgo"),
+                                        ("Caña de azúcar", "cana_de_azucar"),
+                                        ("Café", "cafe"),
+                                    ],
+                                    value="auto",
+                                    label="CULTIVO A EVALUAR",
+                                )
+                        fao_btn = gr.Button(
+                            "EVALUAR APTITUD FAO",
+                            variant="primary",
+                            elem_classes=["muronto-cta"],
+                        )
+                        fao_card = gr.HTML(
+                            value=(
+                                '<div class="muronto-result-box"><div class="muronto-result-title">'
+                                '🌾 Evaluación FAO — esperando parcela</div>'
+                                '<div class="muronto-quote">Seleccione un municipio de la tabla o cargue un '
+                                'GeoJSON y pulse <b>EVALUAR APTITUD FAO</b>. La tarjeta se actualizará con '
+                                'el estado, municipio y coordenadas de esa parcela.</div></div>'
+                            )
+                        )
+                        fao_plot = gr.Plot(
+                            value=build_fao_history_figure(
+                                initial_fao["serie_historica_5_anios"]
+                            ),
+                            label="Comportamiento histórico: NDVI vs. Precipitación (5 años)",
+                        )
+                        fao_download = gr.File(label="Descargar evaluación completa (.json)", interactive=False)
+                        fao_btn.click(
+                            fn=on_evaluate_fao,
+                            inputs=[fao_geojson, fao_lat, fao_lon, fao_buffer, fao_crop],
+                            outputs=[fao_card, fao_plot, fao_download],
+                        )
+                        cargar_municipios_btn.click(
+                            fn=on_cargar_municipios,
+                            inputs=[municipio_estado_filtro],
+                            outputs=[municipio_sel, municipios_tabla],
+                        )
+                        municipio_sel.change(
+                            fn=on_seleccionar_municipio,
+                            inputs=[municipio_sel],
+                            outputs=[fao_lat, fao_lon, fao_geojson],
+                        ).then(
+                            fn=on_evaluate_fao,
+                            inputs=[fao_geojson, fao_lat, fao_lon, fao_buffer, fao_crop],
+                            outputs=[fao_card, fao_plot, fao_download],
+                        )
+                        municipios_timer.tick(
+                            fn=on_refrescar_municipios,
+                            inputs=[municipio_estado_filtro],
+                            outputs=[municipios_tabla],
+                        )
+
+                        _unified_panel("Guárico")
 
         build_login_panel(
             session_state=session_state,

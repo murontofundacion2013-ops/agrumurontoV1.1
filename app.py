@@ -15,6 +15,7 @@ from config.settings import (
     SCALER_PATH,
 )
 from scripts.retrain_weekly import AUDIT_LOG_PATH
+from src.models.ai_data_harvester import AgroResearchAIAgent, llm_providers_disponibles
 from src.models.auto_learning import get_auto_learner
 from src.models.train_pipeline import AgroTrainingPipeline
 from src.ui.dashboard import create_gradio_app
@@ -63,11 +64,20 @@ if __name__ == "__main__":
     app = create_gradio_app()
 
     auto_learner = get_auto_learner()
+    auto_learner.retrainer.harvester = AgroResearchAIAgent()
     if os.getenv("AGRO_AUTO_LEARN", "1").strip().lower() not in {"0", "false", "no", "off"}:
         auto_learner.start()
         logger.info("Autoaprendizaje activo: %s", auto_learner.status())
     else:
         logger.info("Autoaprendizaje desactivado por AGRO_AUTO_LEARN.")
+
+    @app.app.get("/health")
+    async def health():
+        return {
+            "status": "ok",
+            "auto_learn": True,
+            "llm": llm_providers_disponibles(),
+        }
 
     admin_token = os.getenv("AGRO_ADMIN_TOKEN", "")
     if admin_token:

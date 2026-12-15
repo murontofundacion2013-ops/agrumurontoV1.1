@@ -86,8 +86,8 @@ Muestra IFA medio estatal, distribución de clases I–IV y FAO S1–N2, **zonas
 
 Antes del GeoJSON aparece un panel con:
 
-- **Filtro por estado**: `Todos`, `Guárico` o `Portuguesa`.
-- **CARGAR EVALUACIÓN DE MUNICIPIOS**: fuerza un recálculo en tiempo real (limpia caché).
+- **Filtro por estado**: `Todos`, `Guárico` o `Portuguesa`. Al elegir un estado se selecciona y evalúa automáticamente su primer municipio (Guárico → Calabozo, Portuguesa → Acarigua), con coordenadas reales. `Todos` mantiene la parcela actual.
+- **CARGAR EVALUACIÓN DE MUNICIPIOS**: fuerza un recálculo en tiempo real (limpia caché) y aplica el mismo cambio de estado.
 - **Tabla de los 16 municipios**: estado, municipio, latitud, longitud, IFA, **dictamen** (✅ APTO / ⚠️ CONDICIONADO / ❌ NO APTO), clase IA, clase FAO, **cultivo detectado** y labranza. Muestra la hora de actualización.
 - **Dropdown «MUNICIPIO A EVALUAR»**: al elegir uno se rellenan automáticamente latitud y longitud; luego pulsa **EVALUAR APTITUD FAO**.
 

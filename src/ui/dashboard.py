@@ -1918,8 +1918,24 @@ def create_gradio_app() -> gr.Blocks:
 
     def on_cargar_municipios(filtro: str):
         orchestrator.evaluate_state.cache_clear()  # refresco real bajo demanda
-        return gr.update(choices=_opciones_municipios()), _render_municipios_tabla(
-            filtro, con_evaluacion=True
+        opciones = _opciones_municipios()
+        tabla = _render_municipios_tabla(filtro, con_evaluacion=True)
+        if filtro == "Todos":
+            return (
+                gr.update(choices=opciones), tabla,
+                gr.update(), gr.update(), gr.update(),
+            )
+        nodo = next(
+            n for n in GEO_CONFIG.municipalities if n["estado"] == filtro
+        )
+        lat_f, lon_f = float(nodo["lat"]), float(nodo["lon"])
+        valor = f"{lat_f},{lon_f}"
+        return (
+            gr.update(choices=opciones, value=valor),
+            tabla,
+            lat_f,
+            lon_f,
+            gr.update(value=None),  # limpia GeoJSON para que manden estas coordenadas
         )
 
     def on_refrescar_municipios(filtro: str) -> str:
@@ -2561,7 +2577,26 @@ def create_gradio_app() -> gr.Blocks:
                         cargar_municipios_btn.click(
                             fn=on_cargar_municipios,
                             inputs=[municipio_estado_filtro],
-                            outputs=[municipio_sel, municipios_tabla],
+                            outputs=[
+                                municipio_sel, municipios_tabla,
+                                fao_lat, fao_lon, fao_geojson,
+                            ],
+                        ).then(
+                            fn=on_evaluate_fao,
+                            inputs=[fao_geojson, fao_lat, fao_lon, fao_buffer, fao_crop],
+                            outputs=[fao_card, fao_plot, fao_download],
+                        )
+                        municipio_estado_filtro.change(
+                            fn=on_cargar_municipios,
+                            inputs=[municipio_estado_filtro],
+                            outputs=[
+                                municipio_sel, municipios_tabla,
+                                fao_lat, fao_lon, fao_geojson,
+                            ],
+                        ).then(
+                            fn=on_evaluate_fao,
+                            inputs=[fao_geojson, fao_lat, fao_lon, fao_buffer, fao_crop],
+                            outputs=[fao_card, fao_plot, fao_download],
                         )
                         municipio_sel.change(
                             fn=on_seleccionar_municipio,

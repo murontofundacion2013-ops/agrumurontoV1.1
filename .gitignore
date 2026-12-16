@@ -7,3 +7,6 @@ venv/
 *.json.key
 credentials*.json
 .DS_Store
+artifacts/backups/
+artifacts/exports/
+artifacts/user_feedback.jsonl

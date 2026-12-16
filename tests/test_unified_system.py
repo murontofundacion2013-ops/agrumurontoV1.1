@@ -194,9 +194,11 @@ class _FakeHarvester:
 class _FakeLearner:
     def __init__(self) -> None:
         self.llamadas = 0
+        self.ingesta_ya_realizada = None
 
-    def run_once(self, force: bool = False) -> dict:
+    def run_once(self, force: bool = False, ingesta_ya_realizada: bool = False) -> dict:
         self.llamadas += 1
+        self.ingesta_ya_realizada = ingesta_ya_realizada
         return {
             "status": "SUCCESS",
             "metricas_dl": {"val_rmse": 0.015, "val_r2": 0.985},
@@ -317,6 +319,7 @@ def test_sincronizacion_manual_dispara_ingesta_y_reentrenamiento(
     resultado = orchestrador.sincronizar_y_reentrenar_manual(estado="Guárico")
     assert harvester.llamadas == 1
     assert learner.llamadas == 1
+    assert learner.ingesta_ya_realizada is True
     assert resultado["nuevos_registros_reales"] == 42
     assert resultado["pesos_actualizados"] is True
     assert resultado["rmse"] == 0.015 and resultado["r2"] == 0.985

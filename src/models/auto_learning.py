@@ -113,7 +113,9 @@ class AutoLearningScheduler:
             "last_result": self._last_result,
         }
 
-    def run_once(self, force: bool = False) -> dict[str, Any] | None:
+    def run_once(
+        self, force: bool = False, ingesta_ya_realizada: bool = False
+    ) -> dict[str, Any] | None:
         status = self.status()
         if not force and not status["due"]:
             return None
@@ -125,7 +127,9 @@ class AutoLearningScheduler:
                 return skipped
             logger.info("Disparando reentrenamiento automático: %s", status["reason"])
             try:
-                audit = self.retrainer.execute()
+                audit = self.retrainer.execute(
+                    ingesta_ya_realizada=ingesta_ya_realizada
+                )
                 self._last_result = audit
                 return audit
             except Exception as exc:  # el retrainer ya hizo rollback

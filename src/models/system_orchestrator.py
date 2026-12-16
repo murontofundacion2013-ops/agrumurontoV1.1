@@ -517,7 +517,10 @@ class AgroSystemOrchestrator:
         )
         from src.models.auto_learning import get_auto_learner
 
-        resultado = get_auto_learner().run_once(force=True) or {"status": "SKIPPED"}
+        # La ingesta ya la ejecutó este orquestador: se evita un segundo pase.
+        resultado = get_auto_learner().run_once(
+            force=True, ingesta_ya_realizada=True
+        ) or {"status": "SKIPPED"}
         metricas = resultado.get("metricas_dl", {}) if isinstance(resultado, dict) else {}
         return {
             "ingesta": ingesta.model_dump(),

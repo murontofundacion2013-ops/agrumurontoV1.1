@@ -192,7 +192,7 @@ class WeeklyModelRetrainer:
         except OSError as exc:
             logger.warning("No se pudo eliminar el archivo de bloqueo %s: %s", LOCK_FILE, exc)
 
-    def execute(self) -> Dict[str, object]:
+    def execute(self, ingesta_ya_realizada: bool = False) -> Dict[str, object]:
         if LOCK_FILE.exists():
             raise RuntimeError(
                 f"Ya existe un proceso de reentrenamiento en curso ({LOCK_FILE})."
@@ -262,8 +262,9 @@ class WeeklyModelRetrainer:
             logger.info("Dataset actualizado con %d registros hasta %d.", len(df), current_year)
 
             # 1b. Régimen automático: el agente IA ingiere datos reales de la semana
+            # El orquestador puede haberla ejecutado ya en el modo manual.
             ingesta = None
-            if self.harvester is not None:
+            if self.harvester is not None and not ingesta_ya_realizada:
                 try:
                     ingesta = self.harvester.ingesta_incremental(forzar_actualizacion=False)
                     logger.info("Ingesta IA semanal: %s registros reales.", ingesta.registros_nuevos)
@@ -314,6 +315,7 @@ class WeeklyModelRetrainer:
                 "feedback_consumido": len(feedback_ids),
                 "feedback_verificado": feedback_verificado,
                 "ingesta_ia": ingesta.model_dump() if ingesta is not None else None,
+                "ingesta_ya_realizada": bool(ingesta_ya_realizada),
                 "verificacion_prophet": {
                     "fecha": probe["fecha_consultada"],
                     "ifa_portuguesa": probe["pronostico"]["ifa"]["valor"],

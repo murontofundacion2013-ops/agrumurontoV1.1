@@ -75,7 +75,7 @@ class _FakeRetrainer:
     def __init__(self) -> None:
         self.calls = 0
 
-    def execute(self) -> dict:
+    def execute(self, ingesta_ya_realizada: bool = False) -> dict:
         self.calls += 1
         return {"status": "SUCCESS", "retrain_id": "fake"}
 
